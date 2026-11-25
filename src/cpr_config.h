@@ -40,6 +40,10 @@
  * BLE GATT & CHARACTERISTIC UUIDS (Nordic UART Service - NUS)
  * ============================================================================= */
 #define BLE_DEVICE_NAME         "CPR_106"
+
+/* Fixed 6-digit pairing passkey (the App user types it when pairing).
+ * CHANGE PER UNIT before shipping and print it on the unit label. */
+#define BLE_PASSKEY             654321
 #define MANIKIN_NAME_STR        "106"
 #define MANIKIN_TYPE_DEFAULT    1
 
@@ -106,9 +110,12 @@
 #define PACKET_MAGIC_1           0xC2
 #define PROTOCOL_VER             0x06
 #define PTYPE_ANNOUNCE           0x01
-#define PTYPE_COMPRESSION        0x02
-#define PTYPE_AED                0x04
-#define PTYPE_AIR                0x05
+#define PTYPE_COMPRESSION        0x02   /* value: -1 recoil failed, 0 idle, 1 shallow, 2 good */
+#define PTYPE_AIR                0x05   /* value: breath 1 (held 0.5 s), then 0 */
+#define PTYPE_HEART              0x06   /* value: heart mode 0 off, 1 normal pulse */
+#define PTYPE_PAD_CHEST          0x07   /* value: chest pad (= left) 0 detached, 1 attached */
+#define PTYPE_PAD_HIP            0x08   /* value: hip pad (= right) 0 detached, 1 attached */
+/* 0x04 (old PTYPE_AED) is no longer sent by the Manikin; AED events come from the AED unit */
 
 typedef enum {
     DEPTH_FAILED_RECOIL = -1,
@@ -116,19 +123,6 @@ typedef enum {
     DEPTH_SHALLOW       =  1,
     DEPTH_GOOD          =  2
 } depth_result_t;
-
-typedef enum {
-    AED_MODE_DISABLED = 0, /* A0: Deactivate AED */
-    AED_MODE_HIP      = 1, /* A1: Hip AED Pad */
-    AED_MODE_CHEST    = 2  /* A2: Chest AED Pad */
-} aed_mode_t;
-
-/* AED Telemetry & Shock State Codes (Sent in PTYPE_AED packet depth byte) */
-#define AED_STATE_OFF             0   /* Pads detached / AED disabled */
-#define AED_STATE_ON              1   /* Pads attached (Chest or Hip) */
-#define AED_STATE_SHOCK_DELIVERED 2   /* Shock button pressed / delivered */
-#define AED_STATE_SHOCK_ARMED     3   /* Shock armed by app (ready for shock) */
-#define AED_STATE_SHOCK_DISARMED  4   /* Shock disarmed */
 
 typedef enum {
     HEART_STOPPED     = 0,

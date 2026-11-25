@@ -1,5 +1,6 @@
 # CMakeLists.txt - Zephyr RTOS Build Configuration
 # CPR BLE RTOS Controller (No LED Build) for ESP32-C3
+# The mobile App connects directly to the Manikin (no AED bridge any more)
 
 cmake_minimum_required(VERSION 3.20.0)
 
@@ -7,9 +8,6 @@ find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(cpr_ble_zephyr_controller_no_led)
 
 target_include_directories(app PRIVATE src)
-if(CONFIG_CPR_AED_BRIDGE)
-    target_sources(app PRIVATE src/aed_client.c)
-endif()
 
 target_sources(app PRIVATE
     src/main.c
@@ -21,4 +19,3 @@ target_sources(app PRIVATE
     src/air_sensor.c
     src/battery.c
 )
-

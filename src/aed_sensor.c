@@ -1,9 +1,10 @@
 /**
  * @file    aed_sensor.c
  * @brief   49E Linear Hall Effect Sensor Driver Implementation (Zephyr RTOS)
- *          Handles Chest (A2) on ADC1_CH0 (GPIO 0) and Hip (A1) on ADC1_CH1 (GPIO 1).
- *          Enhanced with 16-sample oversampling and hysteresis for thin/small magnets.
- * @version 9.3.0
+ *          Chest pad (= left) on ADC1_CH0 (GPIO 0), Hip pad (= right) on ADC1_CH1 (GPIO 1).
+ *          Both pads are watched at the same time while the listener is active.
+ *          16-sample oversampling + hysteresis + 2-sample confirm for thin/small magnets.
+ * @version 10.0.0
  */
 
 #include "aed_sensor.h"
@@ -14,15 +15,19 @@
 
 LOG_MODULE_REGISTER(aed_sensor, LOG_LEVEL_INF);
 
-static const struct device *adc_dev = NULL;
-static aed_mode_t s_aed_mode        = AED_MODE_DISABLED;
-static int16_t    s_baseline_chest  = 0;
-static int16_t    s_baseline_hip    = 0;
+struct pad {
+    uint8_t channel;
+    const char *name;
+    int16_t baseline;
+    bool    attached;
+    uint8_t confirm;
+};
 
-static bool    s_chest_attached     = false;
-static bool    s_hip_attached       = false;
-static uint8_t s_chest_confirm_count = 0;
-static uint8_t s_hip_confirm_count   = 0;
+static const struct device *adc_dev = NULL;
+static volatile bool s_active = false;
+
+static struct pad s_chest = { .channel = AED_ADC_CH_CHEST, .name = "CHEST" };
+static struct pad s_hip   = { .channel = AED_ADC_CH_HIP,   .name = "HIP"   };
 
 static int adc_read_channel(uint8_t channel, int16_t *out_val)
 {
@@ -67,110 +72,92 @@ static int16_t read_hall_average(uint8_t channel, uint8_t samples)
     return (int16_t)(sum / samples);
 }
 
+static void pad_reset(struct pad *p)
+{
+    p->attached = false;
+    p->confirm  = 0;
+}
+
+static void pad_calibrate(struct pad *p)
+{
+    p->baseline = read_hall_average(p->channel, AED_CALIBRATION_SAMPLES);
+    pad_reset(p);
+    LOG_INF("%s pad calibrated (ch %u): baseline=%d (threshold=%d, hysteresis=%d)",
+            p->name, p->channel, p->baseline, AED_DIFF_THRESHOLD, AED_HYSTERESIS_THRESHOLD);
+}
+
+static bool pad_update(struct pad *p)
+{
+    int16_t current = read_hall_average(p->channel, AED_OVERSAMPLE_COUNT);
+    int16_t diff = (int16_t)abs(current - p->baseline);
+
+    if (!p->attached) {
+        if (diff >= AED_DIFF_THRESHOLD) {
+            if (++p->confirm >= 2) {
+                p->attached = true;
+                p->confirm  = 0;
+                LOG_INF("%s pad ATTACHED (ADC=%d, baseline=%d, diff=%d)", p->name, current, p->baseline, diff);
+            }
+        } else {
+            p->confirm = 0;
+        }
+    } else {
+        if (diff <= AED_HYSTERESIS_THRESHOLD) {
+            if (++p->confirm >= 2) {
+                p->attached = false;
+                p->confirm  = 0;
+                LOG_INF("%s pad DETACHED (ADC=%d, baseline=%d, diff=%d)", p->name, current, p->baseline, diff);
+            }
+        } else {
+            p->confirm = 0;
+        }
+    }
+    return p->attached;
+}
+
 int aed_sensor_init(void)
 {
     adc_dev = DEVICE_DT_GET(DT_NODELABEL(adc0));
     if (!device_is_ready(adc_dev)) {
         LOG_WRN("ADC0 device not ready");
     } else {
-        LOG_INF("ADC0 initialized for Dual 49E Hall sensors (Chest=GPIO0/CH0, Hip=GPIO1/CH1)");
+        LOG_INF("ADC0 initialized for dual 49E Hall sensors (Chest=GPIO0/CH0, Hip=GPIO1/CH1)");
     }
 
-    s_aed_mode = AED_MODE_DISABLED;
-    s_chest_attached = false;
-    s_hip_attached   = false;
-    s_chest_confirm_count = 0;
-    s_hip_confirm_count   = 0;
+    s_active = false;
+    pad_reset(&s_chest);
+    pad_reset(&s_hip);
     return 0;
 }
 
-void aed_sensor_calibrate(void)
+void aed_sensor_set_active(bool active)
 {
-    if (s_aed_mode == AED_MODE_CHEST) {
-        s_baseline_chest = read_hall_average(AED_ADC_CH_CHEST, AED_CALIBRATION_SAMPLES);
-        LOG_INF("Chest AED Calibrated (GPIO 0): Baseline=%d (Sens Threshold=%d, Hyst=%d)",
-                s_baseline_chest, AED_DIFF_THRESHOLD, AED_HYSTERESIS_THRESHOLD);
-    } else if (s_aed_mode == AED_MODE_HIP) {
-        s_baseline_hip = read_hall_average(AED_ADC_CH_HIP, AED_CALIBRATION_SAMPLES);
-        LOG_INF("Hip AED Calibrated (GPIO 1): Baseline=%d (Sens Threshold=%d, Hyst=%d)",
-                s_baseline_hip, AED_DIFF_THRESHOLD, AED_HYSTERESIS_THRESHOLD);
-    }
-}
-
-void aed_sensor_set_mode(aed_mode_t mode)
-{
-    s_aed_mode = mode;
-    s_chest_attached = false;
-    s_hip_attached   = false;
-    s_chest_confirm_count = 0;
-    s_hip_confirm_count   = 0;
-
-    if (mode == AED_MODE_CHEST) {
-        aed_sensor_calibrate();
-        LOG_INF(">>> CHEST AED Pad Monitoring ACTIVATED on GPIO 0 (Cmd 'A2', Threshold=%d)", AED_DIFF_THRESHOLD);
-    } else if (mode == AED_MODE_HIP) {
-        aed_sensor_calibrate();
-        LOG_INF(">>> HIP AED Pad Monitoring ACTIVATED on GPIO 1 (Cmd 'A1', Threshold=%d)", AED_DIFF_THRESHOLD);
+    if (active) {
+        s_active = false;              /* poll loop idles while calibrating */
+        pad_calibrate(&s_chest);
+        pad_calibrate(&s_hip);
+        s_active = true;
+        LOG_INF(">>> AED pad listener ON (both pads, Cmd 'A1')");
     } else {
-        LOG_INF("<<< AED Pad Monitoring DEACTIVATED (Cmd 'A0')");
+        s_active = false;
+        pad_reset(&s_chest);
+        pad_reset(&s_hip);
+        LOG_INF("<<< AED pad listener OFF (Cmd 'A0')");
     }
-}
-
-aed_mode_t aed_sensor_get_mode(void)
-{
-    return s_aed_mode;
 }
 
 bool aed_sensor_is_active(void)
 {
-    return (s_aed_mode != AED_MODE_DISABLED);
+    return s_active;
 }
 
-aed_snapshot_t aed_sensor_read(void)
+void aed_sensor_poll(bool *chest, bool *hip)
 {
-    aed_snapshot_t snap = {
-        .mode = s_aed_mode,
-        .is_attached = false,
-        .raw_adc = 0,
-        .baseline = 0,
-        .diff = 0
-    };
-
-    if (s_aed_mode == AED_MODE_DISABLED) return snap;
-
-    uint8_t channel = (s_aed_mode == AED_MODE_CHEST) ? AED_ADC_CH_CHEST : AED_ADC_CH_HIP;
-    int16_t current = read_hall_average(channel, AED_OVERSAMPLE_COUNT);
-    int16_t baseline = (s_aed_mode == AED_MODE_CHEST) ? s_baseline_chest : s_baseline_hip;
-
-    snap.raw_adc     = current;
-    snap.baseline    = baseline;
-    snap.diff        = abs(current - baseline);
-
-    bool *p_attached = (s_aed_mode == AED_MODE_CHEST) ? &s_chest_attached : &s_hip_attached;
-    uint8_t *p_confirm = (s_aed_mode == AED_MODE_CHEST) ? &s_chest_confirm_count : &s_hip_confirm_count;
-
-    if (!(*p_attached)) {
-        if (snap.diff >= AED_DIFF_THRESHOLD) {
-            (*p_confirm)++;
-            if (*p_confirm >= 2) {
-                *p_attached = true;
-                *p_confirm = 0;
-            }
-        } else {
-            *p_confirm = 0;
-        }
-    } else {
-        if (snap.diff <= AED_HYSTERESIS_THRESHOLD) {
-            (*p_confirm)++;
-            if (*p_confirm >= 2) {
-                *p_attached = false;
-                *p_confirm = 0;
-            }
-        } else {
-            *p_confirm = 0;
-        }
+    if (!s_active) {
+        *chest = false;
+        *hip   = false;
+        return;
     }
-
-    snap.is_attached = *p_attached;
-    return snap;
+    *chest = pad_update(&s_chest);
+    *hip   = pad_update(&s_hip);
 }

@@ -1,11 +1,28 @@
 /**
  * @file    main.c
- * @brief   CPR Training Monitor — Main Application Entry Point (Zephyr RTOS, No LED)
- * @version 9.0.0
+ * @brief   CPR Training Monitor - Main Application Entry Point (Zephyr RTOS, No LED)
+ * @version 10.0.0
+ *
+ * The mobile App is the BLE central and connects directly to the Manikin
+ * (the AED is a separate device, also connected to the App).
+ *
+ * Events sent to the App (15 byte CprPacket, only when a value changes):
+ *   PTYPE_COMPRESSION 0x02  -1 recoil failed, 0 idle, 1 shallow, 2 good
+ *   PTYPE_AIR         0x05  breath 1 (held 0.5 s) then 0
+ *   PTYPE_HEART       0x06  heart mode 0 off, 1 normal pulse
+ *   PTYPE_PAD_CHEST   0x07  chest pad (= left)  0 detached, 1 attached
+ *   PTYPE_PAD_HIP     0x08  hip pad (= right)   0 detached, 1 attached
+ *
+ * Commands from the App (NUS RX):
+ *   C or ?   announce      A0 / A1   pad listener off / on (both pads)
+ *   B0 / B1  breath off/on H0 / H1   heart stopped / normal 72 bpm
+ *
+ * When the App enables notify, the current values are sent once (snapshot).
  */
 
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/bluetooth/bluetooth.h>
 
 #include "cpr_config.h"
@@ -27,143 +44,132 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
 #define PRIORITY_SENSOR     2   /* High priority for deterministic 1 kHz optical sampling */
 #define PRIORITY_HEART      5   /* Background rhythmic haptic driver */
-#define PRIORITY_AED        6   /* 10 Hz telemetry */
-#define PRIORITY_AIR        6   /* 50 Hz pressure telemetry */
+#define PRIORITY_AED        6   /* 10 Hz pad polling */
+#define PRIORITY_AIR        6   /* 50 Hz pressure polling */
 
-static uint8_t  s_device_id[3]   = {0x82, 0x30, 0x9A}; /* Derived from BT MAC */
+#define BREATH_PULSE_MS     500 /* breath event: 1 for 0.5 s, then 0 */
+
+static uint8_t  s_device_id[3] = {0x82, 0x30, 0x9A}; /* Derived from BT MAC */
 static atomic_t s_packet_counter;
 
-#ifdef CONFIG_CPR_AED_BRIDGE
-#include "aed_client.h"
-void cpr_relay_aed(struct bt_conn *app, int8_t state)
-{
-    CprPacket pkt = cpr_protocol_build_packet(PTYPE_AED, state,
-        (uint16_t)atomic_inc(&s_packet_counter), s_device_id);
-    ble_app_send(app, &pkt, sizeof(pkt));
-}
-#endif
-static int8_t   s_last_aed_state = -1;
-static volatile bool s_announce_pending = false;
+/* Current values (for snapshot and change detection) */
+static volatile bool s_heart_on   = false;
+static volatile bool s_last_chest = false;
+static volatile bool s_last_hip   = false;
 
 /* =============================================================================
- * SENSOR & BLE EVENT HANDLERS
+ * EVENT SENDING
  * ============================================================================= */
-static void on_compression_event(depth_result_t result)
+static void send_event(uint8_t type, int8_t value)
 {
-    if (ble_service_is_connected()) {
-        CprPacket cp = cpr_protocol_build_packet(
-            PTYPE_COMPRESSION,
-            (int8_t)result,
-            (uint16_t)atomic_inc(&s_packet_counter),
-            s_device_id
-        );
-        ble_service_send_compression(&cp);
+    if (!ble_service_is_connected()) {
+        return;
     }
+    CprPacket p = cpr_protocol_build_packet(type, value,
+                    (uint16_t)atomic_inc(&s_packet_counter), s_device_id);
+    ble_service_send_packet(&p);
 }
 
-static void on_recoil_event(depth_result_t result)
-{
-    if (ble_service_is_connected()) {
-        CprPacket cp = cpr_protocol_build_packet(
-            PTYPE_COMPRESSION,
-            (int8_t)result,
-            (uint16_t)atomic_inc(&s_packet_counter),
-            s_device_id
-        );
-        ble_service_send_compression(&cp);
-    }
-}
+/* =============================================================================
+ * COMMAND HANDLING
+ * BLE callbacks run in the BLE thread: they only store the request and submit
+ * a work item. The work item (system work queue) does the slow work
+ * (calibration, motor, notify).
+ * ============================================================================= */
+enum { F_HEART, F_PAD, F_AIR, F_ANNOUNCE, F_SNAPSHOT };
 
-static void on_ble_heart_mode_cmd(heart_mode_t mode)
+static atomic_t s_flags;
+static volatile bool s_req_heart = false;
+static volatile bool s_req_pad   = false;
+static volatile bool s_req_air   = false;
+static struct k_work s_cmd_work;
+
+static void on_ble_heart_cmd(bool normal)
 {
-    haptic_set_mode(mode);
+    s_req_heart = normal;
+    atomic_set_bit(&s_flags, F_HEART);
+    k_work_submit(&s_cmd_work);
 }
 
 static void on_ble_announce_cmd(void)
 {
-    s_announce_pending = true;
+    atomic_set_bit(&s_flags, F_ANNOUNCE);
+    k_work_submit(&s_cmd_work);
 }
 
-static void on_ble_aed_mode_cmd(aed_mode_t mode)
+static void on_ble_pad_cmd(bool on)
 {
-    aed_sensor_set_mode(mode);
-    s_last_aed_state = -1;
-    LOG_INF("[BLE CMD] AED Mode set to: %s",
-            (mode == AED_MODE_DISABLED) ? "OFF (Disabled)" :
-            (mode == AED_MODE_HIP) ? "ON (Hip)" : "ON (Chest)");
-    if (ble_service_is_connected()) {
-        int8_t st = (mode == AED_MODE_DISABLED) ? AED_STATE_OFF : AED_STATE_ON;
-        CprPacket p = cpr_protocol_build_packet(
-            PTYPE_AED,
-            st,
-            (uint16_t)atomic_inc(&s_packet_counter),
-            s_device_id
-        );
-        ble_service_send_aed(&p);
+    s_req_pad = on;
+    atomic_set_bit(&s_flags, F_PAD);
+    k_work_submit(&s_cmd_work);
+}
+
+static void on_ble_air_cmd(bool on)
+{
+    s_req_air = on;
+    atomic_set_bit(&s_flags, F_AIR);
+    k_work_submit(&s_cmd_work);
+}
+
+static void on_ble_session(bool notify_on)
+{
+    if (notify_on) {
+        atomic_set_bit(&s_flags, F_SNAPSHOT);
+        k_work_submit(&s_cmd_work);
     }
 }
 
-static void on_ble_air_mode_cmd(bool active)
+static void cmd_work_handler(struct k_work *work)
 {
-    air_sensor_set_active(active);
-}
+    ARG_UNUSED(work);
 
-static volatile bool s_shock_armed = false;
+    if (atomic_test_and_clear_bit(&s_flags, F_HEART)) {
+        bool on = s_req_heart;
+        haptic_set_mode(on ? HEART_NORMAL : HEART_STOPPED);
+        s_heart_on = on;
+        LOG_INF("[CMD] Heart %s (H%d)", on ? "NORMAL 72 bpm" : "STOPPED", on ? 1 : 0);
+        send_event(PTYPE_HEART, on ? 1 : 0);
+    }
 
-/* Called when Mobile App turns Shock ON (Arm) or OFF (Disarm) */
-static void on_ble_shock_mode_cmd(bool armed)
-{
-    s_shock_armed = armed;
-    if (armed) {
-        LOG_INF("[BLE CMD] Shock ARMED (ON - Ready for delivery)");
+    if (atomic_test_and_clear_bit(&s_flags, F_PAD)) {
+        /* Pad events (attached / detached) are sent by the pad thread on change,
+         * including the "detached" events when the listener is switched off. */
+        aed_sensor_set_active(s_req_pad);
+    }
+
+    if (atomic_test_and_clear_bit(&s_flags, F_AIR)) {
+        air_sensor_set_active(s_req_air);   /* calibration takes about 1 s */
+    }
+
+    if (atomic_test_and_clear_bit(&s_flags, F_ANNOUNCE)) {
         if (ble_service_is_connected()) {
-            CprPacket p = cpr_protocol_build_packet(
-                PTYPE_AED,
-                AED_STATE_SHOCK_ARMED,
+            AnnouncePacket ap = cpr_protocol_build_announce(
                 (uint16_t)atomic_inc(&s_packet_counter),
-                s_device_id
-            );
-            ble_service_send_aed(&p);
+                s_device_id,
+                battery_get_percentage());
+            ble_service_send_announce(&ap);
         }
-    } else {
-        LOG_INF("[BLE CMD] Shock DISARMED (OFF)");
-        if (ble_service_is_connected()) {
-            CprPacket p = cpr_protocol_build_packet(
-                PTYPE_AED,
-                AED_STATE_SHOCK_DISARMED,
-                (uint16_t)atomic_inc(&s_packet_counter),
-                s_device_id
-            );
-            ble_service_send_aed(&p);
-        }
+    }
+
+    if (atomic_test_and_clear_bit(&s_flags, F_SNAPSHOT)) {
+        /* App just enabled notify: send the current values once */
+        send_event(PTYPE_HEART,     s_heart_on ? 1 : 0);
+        send_event(PTYPE_PAD_CHEST, s_last_chest ? 1 : 0);
+        send_event(PTYPE_PAD_HIP,   s_last_hip ? 1 : 0);
     }
 }
 
-/* Called when physical shock is delivered by the external AED hardware */
-void cpr_on_hardware_shock_delivered(void)
+/* =============================================================================
+ * SENSOR EVENT HANDLERS (compression / recoil, from the IR sensor thread)
+ * ============================================================================= */
+static void on_compression_event(depth_result_t result)
 {
-    LOG_INF("============================================");
-    LOG_INF("   *** PHYSICAL AED SHOCK DELIVERED! ***    ");
-    LOG_INF("============================================");
+    send_event(PTYPE_COMPRESSION, (int8_t)result);
+}
 
-    /* 1. Trigger physical muscle spasm twitch on motor (180ms) */
-    haptic_shock_twitch();
-
-    /* 2. Resume normal sinus rhythm after successful defibrillation */
-    haptic_set_mode(HEART_NORMAL);
-    s_shock_armed = false;
-
-    /* 3. Notify connected mobile app that shock was delivered */
-    if (ble_service_is_connected()) {
-        CprPacket p = cpr_protocol_build_packet(
-            PTYPE_AED,
-            AED_STATE_SHOCK_DELIVERED,
-            (uint16_t)atomic_inc(&s_packet_counter),
-            s_device_id
-        );
-        ble_service_send_aed(&p);
-        ble_service_send_string("SHOCK:DELIVERED\n");
-    }
+static void on_recoil_event(depth_result_t result)
+{
+    send_event(PTYPE_COMPRESSION, (int8_t)result);
 }
 
 /* =============================================================================
@@ -199,7 +205,8 @@ static void heart_thread_entry(void *p1, void *p2, void *p3)
 K_THREAD_DEFINE(heart_tid, STACK_SIZE_HEART, heart_thread_entry, NULL, NULL, NULL,
                 PRIORITY_HEART, 0, 0);
 
-/* 3. AED Thread: 10 Hz 49E Hall Effect Pad Detection (Chest A2 & Hip A1) */
+/* 3. Pad Thread: 10 Hz 49E Hall pad detection (padChest = left, padHip = right).
+ *    Sends an event only when a pad value changes. */
 static void aed_thread_entry(void *p1, void *p2, void *p3)
 {
     ARG_UNUSED(p1);
@@ -207,61 +214,55 @@ static void aed_thread_entry(void *p1, void *p2, void *p3)
     ARG_UNUSED(p3);
 
     while (1) {
-        if (aed_sensor_is_active()) {
-            aed_snapshot_t aed = aed_sensor_read();
-            int8_t state = aed.is_attached ? 1 : 0;
-            if (state != s_last_aed_state) {
-                s_last_aed_state = state;
-                if (ble_service_is_connected()) {
-                    CprPacket p = cpr_protocol_build_packet(
-                        PTYPE_AED,
-                        state,
-                        (uint16_t)atomic_inc(&s_packet_counter),
-                        s_device_id
-                    );
-                    ble_service_send_aed(&p);
-                    LOG_INF("[AED Telemetry] Mode=%s, Attached=%s (ADC=%d, Baseline=%d, Diff=%d)",
-                            (aed.mode == AED_MODE_CHEST) ? "CHEST (A2)" : "HIP (A1)",
-                            aed.is_attached ? "YES" : "NO",
-                            aed.raw_adc,
-                            aed.baseline,
-                            aed.diff);
-                }
-            }
-            k_msleep(AED_SAMPLE_INTERVAL_MS);
-        } else {
-            k_msleep(100);
+        bool chest = false;
+        bool hip   = false;
+
+        aed_sensor_poll(&chest, &hip);      /* returns false, false while the listener is off */
+
+        if (chest != s_last_chest) {
+            s_last_chest = chest;
+            send_event(PTYPE_PAD_CHEST, chest ? 1 : 0);
+            LOG_INF("[PAD] padChest = %d", chest ? 1 : 0);
         }
+        if (hip != s_last_hip) {
+            s_last_hip = hip;
+            send_event(PTYPE_PAD_HIP, hip ? 1 : 0);
+            LOG_INF("[PAD] padHip = %d", hip ? 1 : 0);
+        }
+
+        k_msleep(aed_sensor_is_active() ? AED_SAMPLE_INTERVAL_MS : 100);
     }
 }
 K_THREAD_DEFINE(aed_tid, STACK_SIZE_AED, aed_thread_entry, NULL, NULL, NULL,
                 PRIORITY_AED, 0, 0);
 
-/* 4. Air Thread: 50 Hz Digital Breath Detection on GPIO 1 */
+/* 4. Air Thread: 50 Hz breath detection. Event: 1 when a breath is detected,
+ *    0 again after 0.5 s. */
 static void air_thread_entry(void *p1, void *p2, void *p3)
 {
     ARG_UNUSED(p1);
     ARG_UNUSED(p2);
     ARG_UNUSED(p3);
 
+    int64_t off_at = 0;     /* time to send the "0", 0 = no pulse running */
+
     while (1) {
         if (air_sensor_is_active()) {
             bool is_air = false;
-            if (air_sensor_update(&is_air)) {
-                if (ble_service_is_connected()) {
-                    CprPacket p = cpr_protocol_build_packet(
-                        PTYPE_AIR,
-                        is_air ? 1 : 0,
-                        (uint16_t)atomic_inc(&s_packet_counter),
-                        s_device_id
-                    );
-                    ble_service_send_air(&p);
-                    LOG_INF("[Breath Telemetry] Breath=%s", is_air ? "DETECTED (ON)" : "RELEASED (OFF)");
-                }
+            if (air_sensor_update(&is_air) && is_air && off_at == 0) {
+                send_event(PTYPE_AIR, 1);
+                off_at = k_uptime_get() + BREATH_PULSE_MS;
+                LOG_INF("[Breath] 1");
             }
             k_msleep(AIR_SAMPLE_INTERVAL_MS);
         } else {
-            k_msleep(100);
+            k_msleep(AIR_SAMPLE_INTERVAL_MS);
+        }
+
+        if (off_at != 0 && (k_uptime_get() >= off_at || !air_sensor_is_active())) {
+            send_event(PTYPE_AIR, 0);
+            off_at = 0;
+            LOG_INF("[Breath] 0");
         }
     }
 }
@@ -277,6 +278,8 @@ int main(void)
     LOG_INF(" CPR Monitor v%s [Zephyr RTOS No-LED]", FW_VERSION_STR);
     LOG_INF("==================================================");
 
+    k_work_init(&s_cmd_work, cmd_work_handler);
+
     /* 1. Initialize Bare-Metal Drivers */
     ir_sensor_init();
     haptic_init();
@@ -287,11 +290,11 @@ int main(void)
     /* 2. Register Callback Handlers */
     ir_sensor_register_callbacks(on_compression_event, on_recoil_event);
     ble_service_register_callbacks(
-        on_ble_heart_mode_cmd,
+        on_ble_heart_cmd,
         on_ble_announce_cmd,
-        on_ble_aed_mode_cmd,
-        on_ble_air_mode_cmd,
-        on_ble_shock_mode_cmd
+        on_ble_pad_cmd,
+        on_ble_air_cmd,
+        on_ble_session
     );
 
     /* 3. Initialize BLE GATT & Advertising */
@@ -300,24 +303,12 @@ int main(void)
         LOG_ERR("BLE initialization failed (err %d)", ret);
     }
 
-    LOG_INF("System boot sequence complete. Active threads: Sensor, Heart, AED, Air.");
+    LOG_INF("System boot sequence complete. Active threads: Sensor, Heart, Pads, Air.");
 
-    /* 4. Main Telemetry & Watchdog Loop (Every 5 seconds) */
+    /* 4. Main Watchdog Loop (Every 5 seconds) */
     while (1) {
         uint8_t batt_pct = battery_get_percentage();
         ble_service_set_battery_level(batt_pct);
-
-        if (s_announce_pending) {
-            s_announce_pending = false;
-            if (ble_service_is_connected()) {
-                AnnouncePacket ap = cpr_protocol_build_announce(
-                    (uint16_t)atomic_inc(&s_packet_counter),
-                    s_device_id,
-                    batt_pct
-                );
-                ble_service_send_announce(&ap);
-            }
-        }
 
         /* Ensure advertising is active whenever disconnected */
         if (!ble_service_is_connected()) {
@@ -325,7 +316,7 @@ int main(void)
         }
 
         LOG_INF("[HEALTH] State: %s | Battery: %u%% | CPM: %u",
-                ble_service_is_connected() ? "CONNECTED" : 
+                ble_service_is_connected() ? "CONNECTED" :
                 (ble_service_is_advertising() ? "ADVERTISING" : "IDLE"),
                 batt_pct,
                 cpm_tracker_get_current_rate());
@@ -335,4 +326,3 @@ int main(void)
 
     return 0;
 }
-

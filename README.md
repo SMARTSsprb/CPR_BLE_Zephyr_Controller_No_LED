@@ -2,40 +2,32 @@
 
 Ultra-low-latency, deterministic CPR Training Monitor firmware running on **Zephyr RTOS v4.x** for the **ESP32-C3 Super Mini**.
 
+> **Firmware v10.0.0:** the mobile App now connects **directly** to the Manikin **and** directly to the AED.
+> The Manikin no longer connects to the AED (the old `@` bridge was removed).
+> `bin/zephyr.bin` is the OLD firmware: rebuild before flashing (see section 7).
+> This version has not been compiled or run yet; test with nRF Connect first.
+
 ---
 
-## 1. System Overview & Dual-Role BLE Architecture
-
-![CPR Training Ecosystem — Overall System & AED Flow](aed_overall_system_flow.png)
-
-The CPR Manikin controller operates simultaneously as a **BLE Peripheral (GATT Server)** for the Mobile Training Application and as a **BLE Central (GATT Client)** for assigned external AED Shock Controllers:
+## 1. System Overview (star topology, the App is the hub)
 
 ```
-                      ┌─────────────────────────┐
-                      │    Mobile Application   │
-                      │     (Tablet / Phone)    │
-                      └────────────┬────────────┘
-                                   │
-                    BLE Link 1     │  1. Receives CPR Sensor Telemetry
-                 (GATT Peripheral) │  2. Manages AED Assignment via '@' commands
-                                   ▼
-┌───────────────────────────────────────────────────────────────┐
-│                    CPR Manikin Controller                     │
-│                 ESP32-C3 Super Mini (Zephyr)                  │
-│                                                               │
-│  • Primary Service (NUS): Real-time Compression, Air, Batt    │
-│  • Assigned AED Bridge  : Scans, pairs, & relays AED status   │
-└──────────────────────────────┬────────────────────────────────┘
-                               │
-                    BLE Link 2 │  Direct Central Connection
-                  (GATT Central)│  Subscribes to NUS TX notifications
-                               ▼
-┌───────────────────────────────────────────────────────────────┐
-│                    AED Shock Controller                       │
-│                 ESP32-C3 Super Mini (Zephyr)                  │
-│                      Device: "AED_001"                        │
-└───────────────────────────────────────────────────────────────┘
+                  ┌─────────────────────────┐
+                  │    Mobile Application   │
+                  │   (BLE central, hub)    │
+                  └───────┬─────────┬───────┘
+         BLE link 1       │         │       BLE link 2
+   passkey, bonded, NUS   │         │   passkey, bonded, NUS
+                          ▼         ▼
+            ┌──────────────────┐   ┌──────────────────┐
+            │  CPR Manikin     │   │  AED Controller  │
+            │  "CPR_106"       │   │  "AED_001"       │
+            │  (peripheral)    │   │  (peripheral)    │
+            └──────────────────┘   └──────────────────┘
+                 Manikin and AED never talk to each other.
 ```
+
+The App reads the pads from the Manikin and decides when to enable the AED shock button (command `S1`).
 
 ---
 
@@ -43,8 +35,8 @@ The CPR Manikin controller operates simultaneously as a **BLE Peripheral (GATT S
 
 | Pin | Devicetree Node | Type | Hardware Mapping |
 | :--- | :--- | :--- | :--- |
-| **GPIO 0** | `adc0` (channel@0) | `ADC1_CH0` | 49E Linear Hall Sensor: **Chest AED Pad** (`A2`) |
-| **GPIO 1** | `adc0` (channel@1) | `ADC1_CH1` | 49E Linear Hall Sensor: **Hip AED Pad** (`A1`) |
+| **GPIO 0** | `adc0` (channel@0) | `ADC1_CH0` | 49E Linear Hall Sensor: **padChest** (= left pad) |
+| **GPIO 1** | `adc0` (channel@1) | `ADC1_CH1` | 49E Linear Hall Sensor: **padHip** (= right pad) |
 | **GPIO 2** | `adc0` (channel@2) | `ADC1_CH2` | Battery Voltage Divider (2:1, 100kΩ/100kΩ) |
 | **GPIO 3** | `ir1_pin` | `gpio-keys` | Optical IR Shallow Sensor (Active-LOW) |
 | **GPIO 4** | `ir2_pin` | `gpio-keys` | Optical IR Good Depth Sensor (Active-LOW) |
@@ -54,78 +46,67 @@ The CPR Manikin controller operates simultaneously as a **BLE Peripheral (GATT S
 
 ---
 
-## 3. Dedicated Sensor Channels & Real-Time Telemetry
+## 3. Commands (App -> Manikin, NUS RX, plain ASCII)
 
-* **Chest AED (`A2`)**: Monitored strictly on **GPIO 0 (`ADC1_CH0`)**.
-* **Hip AED (`A1`)**: Monitored strictly on **GPIO 1 (`ADC1_CH1`)**.
-* **Compression Depth**: Optical IR interrupted sensors on **GPIO 3** (Shallow) and **GPIO 4** (Good depth) polled at 1 kHz with a 20 µs glitch filter.
-* **Mouth Airway Breath Detection (`M1`/`M0`)**: Sampled at 50 Hz via BMP280 barometric pressure sensor on **I2C0 (GPIO 8/9)**.
-* **Haptic Feedback**: High-definition dual-pulse cardiac cycle (Lub-Dub, 330 ms total duration) generated via hardware LEDC PWM on **GPIO 6**.
+| Command | Action |
+| :--- | :--- |
+| **`C`** or **`?`** | Announce request: Manikin replies with the 20-byte ANNOUNCE packet |
+| **`A0`** / **`A1`** | Pad listener off / on. `A1` calibrates **both** pads (pads must be detached) and starts waiting for detection |
+| **`B0`** / **`B1`** | Breath listener off / on (BMP280 calibrates for about 1 s) |
+| **`H0`** / **`H1`** | Heart stopped / heart normal pulse (72 bpm) |
 
----
-
-## 4. Assigned AED BLE Bridge Subsystem (`aed_client`)
-
-When built with `CONFIG_CPR_AED_BRIDGE=y` (via `aed-bridge.conf`), the Manikin firmware enables an independent background Central engine to scan, pair, and communicate with nearby AED units.
-
-### Mobile App Control Grammar (`@` Protocol)
-
-Commands sent from the Mobile Application to the Manikin's NUS RX characteristic:
-
-| Command | Action | Response from Manikin (NUS TX) |
-| :--- | :--- | :--- |
-| **`@LIST`** | Initiates a 4-second passive BLE scan for AEDs broadcasting manufacturer ID `0xC9C4` (`[0xC4, 0xC9, 0x00]`). | `@SCANNING`<br>`@<TOKEN>:<MAC_ADDR>` (per discovered AED)<br>`@LIST_END` |
-| **`@SET:<TOKEN>`** | Assigns and initiates pairing with the selected AED token. | `@ASSIGNED`<br>`@PAIRING`<br>`@SECURED`<br>`@SUBSCRIBED`<br>`@TELEMETRY_V1` |
-| **`@GET`** | Queries current AED assignment and connection status. | Returns status (`@SUBSCRIBED`, `@DISCONNECTED`, `@UNASSIGNED`) and `@PEER:<MAC>:<B/S>` |
-| **`@CLEAR`** | Unpairs and disconnects current AED, clearing persistent storage. | `@RELEASING` followed by `@UNASSIGNED` |
-
-### Security & State Persistence
-* **Bonding & Encryption:** The bridge requires `BT_SECURITY_L2` before pairing.
-* **Flash Storage:** Assigned AED peer identity is persisted in NVS (`trainer/peer`) via Zephyr Settings, automatically reconnecting upon reboot.
+Unknown commands are ignored. The old commands (`A2`, `M`, `E`, `D`, `K`, `S`, `B` single beat, `H2`, `H3`, `SHOCK_*`, `@...`) were removed.
+When the App disconnects, the Manikin stops everything (heart stopped, pad and breath listeners off).
 
 ---
 
-## 5. Companion Wire Protocol v1 (`aed_wire.h`)
+## 4. Events (Manikin -> App, NUS TX notify, 15-byte `CprPacket`)
 
-Frames notified by the AED unit over NUS TX to the Manikin:
+Events are sent **only when a value changes**. When the App enables notify, the current values (heart, padChest, padHip) are sent once (snapshot).
 
-```
-[Byte 0: 0xAE] [Byte 1: 0x01] [Byte 2: Event] [Bytes 3-4: 16-bit Sequence (LE)]
-```
-
-* **`0x00` (`AED_HELLO`)**: Arming frame sent immediately upon subscription; arms stream and prompts `@TELEMETRY_V1`.
-* **`0x01` (`AED_POWER_OFF`)**: Relays `AED_STATE_OFF` (0) to App.
-* **`0x02` (`AED_POWER_ON`)**: Relays `AED_STATE_ON` (1) to App.
-* **`0x03` (`AED_SIM_DELIVERED`)**: Relays `AED_STATE_SHOCK_DELIVERED` (2) to App via standard 15-byte `CprPacket` (`PTYPE_AED`).
-
----
-
-## 6. Binary Telemetry Packet Format (Manikin $\rightarrow$ Mobile App)
-
-The Manikin streams fixed 15-byte binary packets (`CprPacket`) to the App:
+| Type | Event | Value (byte 10) |
+| :---: | :--- | :--- |
+| `0x02` | compression | `-1` recoil failed, `0` idle, `1` shallow, `2` good |
+| `0x05` | breath | `1` when a breath is detected, `0` again after 0.5 s |
+| `0x06` | heart mode | `0` off, `1` normal pulse |
+| `0x07` | padChest (= padLeft) | `0` detached, `1` attached |
+| `0x08` | padHip (= padRight) | `0` detached, `1` attached |
+| `0x01` | announce (20 bytes) | reply to `C` / `?`: battery, deviceID, name, device type |
 
 | Offset | Field | Type | Description |
 | :---: | :--- | :--- | :--- |
 | **[0..1]** | `magic` | `uint8_t[2]` | `0xC9`, `0xC2` |
 | **[2]** | `version` | `uint8_t` | `0x06` |
-| **[3]** | `type` | `uint8_t` | `0x01` (Announce), `0x02` (Compression), `0x04` (AED), `0x05` (Air) |
+| **[3]** | `type` | `uint8_t` | event type (table above) |
 | **[4..7]** | `timestamp` | `uint32_t` | Little-endian millisecond uptime |
 | **[8..9]** | `id` | `uint16_t` | Rolling packet index |
-| **[10]** | `depth` / `state` | `int8_t` | Sensor depth result or AED state code |
+| **[10]** | `value` | `int8_t` | event value |
 | **[11..13]** | `deviceID` | `uint8_t[3]`| Last 3 bytes of Bluetooth MAC |
 | **[14]** | `checksum` | `uint8_t` | XOR of bytes [0..13] |
+
+The old `PTYPE_AED` (`0x04`) is no longer sent by the Manikin. AED events come from the AED itself.
+
+---
+
+## 5. BLE Security
+
+* LE Secure Connections only, **fixed passkey** (`BLE_PASSKEY` in `src/cpr_config.h`, default `654321`). **Change it per unit** and print it on the label.
+* Every GATT attribute needs an authenticated + encrypted link (`BT_GATT_PERM_*_AUTHEN`).
+* One bonded App (`BT_MAX_PAIRED=1`), bond stored in flash (NVS via Zephyr Settings).
+* Not implemented yet: button-triggered pairing mode and advertising only to the bonded App.
+
+---
+
+## 6. Sensor Channels
+
+* **Pads:** both pads are read together while the listener is on (`A1`), 10 Hz, 16-sample oversampling, hysteresis and 2-sample confirm.
+* **Compression depth:** optical IR sensors on **GPIO 3** (Shallow) and **GPIO 4** (Good depth) polled at 1 kHz with a 20 µs glitch filter.
+* **Breath:** BMP280 pressure sensor on **I2C0 (GPIO 8/9)** sampled at 50 Hz.
+* **Haptic:** dual-pulse cardiac cycle (Lub-Dub, 330 ms) via LEDC PWM on **GPIO 6**.
 
 ---
 
 ## 7. Build & Flash Instructions
-
-### Option A: Flash Precompiled Zephyr Binary
-
-```powershell
-python -m esptool --chip esp32c3 --port COM7 --baud 921600 write_flash 0x0 bin/zephyr.bin
-```
-
-### Option B: Build from Source with AED Bridge Support
 
 ```powershell
 # Environment setup
@@ -133,13 +114,16 @@ $env:ZEPHYR_BASE="C:\zephyrproject\zephyr"
 $env:ZEPHYR_TOOLCHAIN_VARIANT="cross-compile"
 $env:CROSS_COMPILE="C:/Users/sedhu/AppData/Local/Arduino15/packages/esp32/tools/esp-rv32/2601/bin/riscv32-esp-elf-"
 
-# Configure CMake with AED bridge overlay
-cmake -G Ninja -B build -S . -DBOARD=esp32c3_devkitm -DOVERLAY_CONFIG="aed-bridge.conf" -DCMAKE_C_FLAGS="-BC:/zb/as_bin/ -fno-lto -fno-use-linker-plugin"
-
-# Compile and generate binary
+# Configure and build (no overlay needed any more)
+cmake -G Ninja -B build -S . -DBOARD=esp32c3_devkitm -DCMAKE_C_FLAGS="-BC:/zb/as_bin/ -fno-lto -fno-use-linker-plugin"
 ninja -C build zephyr/zephyr.elf
 python -m esptool --chip esp32c3 elf2image --ram-only-header --flash-mode dio --flash-freq 80m --flash-size 4MB -o bin/zephyr.bin build/zephyr/zephyr.elf
+
+# Flash
+python -m esptool --chip esp32c3 --port COM7 --baud 921600 write_flash 0x0 bin/zephyr.bin
 ```
+
+Bond storage needs the board's `storage_partition` (flash). If the build complains about it, check the flash layout of `esp32c3_devkitm`.
 
 ---
 
@@ -147,30 +131,25 @@ python -m esptool --chip esp32c3 elf2image --ram-only-header --flash-mode dio --
 
 ```
 CPR_BLE_Zephyr_Controller_No_LED/
-├── bin/
-│   └── zephyr.bin                 ← Verified precompiled Zephyr binary
+├── bin/zephyr.bin                 ← OLD precompiled binary (rebuild!)
 ├── src/
-│   ├── main.c                     ← Application entry point & sensor threads
-│   ├── cpr_config.h               ← System pinout, timings, and protocol constants
+│   ├── main.c                     ← Entry point, event sending, command work, sensor threads
+│   ├── cpr_config.h               ← Pinout, timings, passkey, packet type codes
 │   ├── cpr_protocol.c / .h        ← 15-byte & 20-byte packet serialization
-│   ├── ble_service.c / .h         ← BLE GATT NUS peripheral service
-│   ├── aed_client.c / .h          ← Assigned AED BLE Central bridge engine
-│   ├── aed_wire.h                 ← Companion 5-byte AED telemetry wire decoder
+│   ├── ble_service.c / .h         ← BLE peripheral: NUS, security, command parser
 │   ├── ir_sensor.c / .h           ← 1 kHz optical compression sensing
-│   ├── haptic.c / .h              ← High-definition cardiac PWM haptic driver
-│   ├── aed_sensor.c / .h          ← Dual 49E linear Hall sensor ADC driver
+│   ├── haptic.c / .h              ← Cardiac PWM haptic driver
+│   ├── aed_sensor.c / .h          ← Dual 49E Hall sensor driver (padChest + padHip)
 │   ├── air_sensor.c / .h          ← BMP280 airway pressure breath detector
-│   └── battery.c / .h             ← ADC battery voltage monitor & percentage
-├── app.overlay                    ← Devicetree overlay for ESP32-C3 Super Mini
-├── CMakeLists.txt                 ← Zephyr build configuration
-├── Kconfig                        ← Opt-in symbols including CONFIG_CPR_AED_BRIDGE
-├── aed-bridge.conf                ← Kconfig overlay enabling AED Central bridge
-├── prj.conf                       ← Base Zephyr RTOS project configuration
-└── README.md                      ← Documentation
+│   └── battery.c / .h             ← ADC battery monitor
+├── _removed_aed_bridge/           ← Old AED central bridge (not built, kept for reference)
+├── app.overlay                    ← Devicetree overlay
+├── CMakeLists.txt, Kconfig, prj.conf
+└── README.md
 ```
 
 ---
 
 ## 9. Related Firmware
 
-* **External AED Shock Controller (Zephyr RTOS):** [SMARTSsprb/CPR_Zephyr_AED_Controller](https://github.com/SMARTSsprb/CPR_Zephyr_AED_Controller)
+* **External AED Shock Controller (Zephyr RTOS):** `CPR_Zephyr_AED_Controller-master` (same App link design, commands `C ? P0 P1 S0 S1`)
