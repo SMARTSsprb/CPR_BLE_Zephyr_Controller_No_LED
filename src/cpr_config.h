@@ -39,12 +39,12 @@
 /* =============================================================================
  * BLE GATT & CHARACTERISTIC UUIDS (Nordic UART Service - NUS)
  * ============================================================================= */
-#define BLE_DEVICE_NAME         "CPR_106"
+#define BLE_DEVICE_NAME         "CPR_101"
 
 /* Fixed 6-digit pairing passkey (the App user types it when pairing).
  * CHANGE PER UNIT before shipping and print it on the unit label. */
 #define BLE_PASSKEY             654321
-#define MANIKIN_NAME_STR        "106"
+#define MANIKIN_NAME_STR        "101"
 #define MANIKIN_TYPE_DEFAULT    1
 
 /* Nordic UART Service 128-bit UUIDs */
@@ -169,7 +169,7 @@ typedef struct {
     uint16_t id;             /* [8..9]   Rolling packet index */
     int8_t   depth;          /* [10]     Battery Percentage */
     uint8_t  deviceID[3];    /* [11..13] MAC bytes [3..5] */
-    char     manikinName[4]; /* [14..17] "106\0" */
+    char     manikinName[4]; /* [14..17] "101\0" */
     uint8_t  manikinType;    /* [18]     1 */
     uint8_t  checksum;       /* [19]     XOR of bytes [0..18] */
 } AnnouncePacket;
