@@ -6,8 +6,8 @@
  * Commands (NUS RX):  C ?  |  A0 A1  |  B0 B1  |  H0 H1
  * Events   (NUS TX):  15 byte CprPacket / 20 byte AnnouncePacket notifications
  *
- * Security: LE Secure Connections only, fixed passkey (BLE_PASSKEY in
- * cpr_config.h), bonded. All GATT attributes need an authenticated link.
+ * Security: LE Secure Connections, Just Works (no passkey), bonded.
+ * All GATT attributes need an encrypted link.
  */
 
 #include "ble_service.h"
@@ -118,19 +118,19 @@ static void on_nus_tx_ccc_changed(const struct bt_gatt_attr *attr, uint16_t valu
     if (s_session_cb) s_session_cb(on);
 }
 
-/* GATT Service Declaration: every attribute needs an authenticated link */
+/* GATT Service Declaration: every attribute needs an encrypted link */
 BT_GATT_SERVICE_DEFINE(nus_svc,
     BT_GATT_PRIMARY_SERVICE(&nus_uuid),
     BT_GATT_CHARACTERISTIC(&nus_rx_uuid.uuid,
                            BT_GATT_CHRC_WRITE | BT_GATT_CHRC_WRITE_WITHOUT_RESP,
-                           BT_GATT_PERM_WRITE_AUTHEN,
+                           BT_GATT_PERM_WRITE,
                            NULL, on_nus_rx_write, NULL),
     BT_GATT_CHARACTERISTIC(&nus_tx_uuid.uuid,
                            BT_GATT_CHRC_NOTIFY | BT_GATT_CHRC_READ,
-                           BT_GATT_PERM_READ_AUTHEN,
+                           BT_GATT_PERM_READ,
                            on_nus_tx_read, NULL, NULL),
     BT_GATT_CCC(on_nus_tx_ccc_changed,
-                BT_GATT_PERM_READ_AUTHEN | BT_GATT_PERM_WRITE_AUTHEN),
+                BT_GATT_PERM_READ | BT_GATT_PERM_WRITE),
 );
 
 #define NUS_TX_ATTR_INDEX 4
@@ -202,13 +202,12 @@ static void connected(struct bt_conn *conn, uint8_t err)
     s_client_connected = true;
     k_spin_unlock(&peer_lock, key);
     s_is_advertising = false;
-    LOG_INF(">>> App connected (authenticated pairing required)");
+    LOG_INF(">>> App connected (Just Works pairing)");
 
-    /* Ask the App to secure the link (passkey pairing / encryption) */
-    int sec = bt_conn_set_security(conn, BT_SECURITY_L4);
-    if (sec) {
-        LOG_WRN("bt_conn_set_security failed (err %d)", sec);
-    }
+    /* No security request here: the App finishes service discovery first and
+     * pairs when it touches an encrypted characteristic (PERM_*_ENCRYPT).
+     * Requesting security at connect time makes Windows / phones fail
+     * discovery ("Unreachable"). */
 }
 
 static void disconnected(struct bt_conn *conn, uint8_t reason)
@@ -249,34 +248,63 @@ BT_CONN_CB_DEFINE(conn_callbacks) = {
     .recycled     = recycled,
 };
 
-/* Pairing: fixed passkey, the App user types it */
-static void auth_passkey_display(struct bt_conn *conn, unsigned int passkey)
-{
-    ARG_UNUSED(conn);
-    ARG_UNUSED(passkey);
-    LOG_INF("Pairing: App must enter the unit passkey");
-}
-
+/* Pairing: Just Works (no passkey, no display/keyboard IO capability) */
 static void auth_cancel(struct bt_conn *conn)
 {
     ARG_UNUSED(conn);
     LOG_WRN("Pairing cancelled");
 }
 
-#if defined(CONFIG_BT_APP_PASSKEY)
-static uint32_t auth_app_passkey(struct bt_conn *conn)
+#if defined(CONFIG_BT_SMP_APP_PAIRING_ACCEPT)
+/* A host that already has a bond here and asks to pair AGAIN has lost its key
+ * (the App / PC did "Remove device"). Zephyr 4.5+ then rejects the new pairing
+ * because of the old keys. Delete our old bond (this drops the link) so the
+ * host's next attempt pairs like a first-time pairing. */
+static struct k_work s_unpair_work;
+static bt_addr_le_t  s_unpair_addr;
+
+static void unpair_work_handler(struct k_work *work)
 {
-    ARG_UNUSED(conn);
-    return (uint32_t)BLE_PASSKEY;
+    ARG_UNUSED(work);
+    int err = bt_unpair(BT_ID_DEFAULT, &s_unpair_addr);
+    LOG_INF("Old bond removed (err %d): host must pair again", err);
+}
+
+struct bond_ctx {
+    const bt_addr_le_t *dst;
+    bool found;
+};
+
+static void find_bond(const struct bt_bond_info *info, void *user_data)
+{
+    struct bond_ctx *ctx = user_data;
+    if (bt_addr_le_eq(&info->addr, ctx->dst)) {
+        ctx->found = true;
+    }
+}
+
+static enum bt_security_err auth_pairing_accept(struct bt_conn *conn,
+                                                const struct bt_conn_pairing_feat *const feat)
+{
+    ARG_UNUSED(feat);
+    struct bond_ctx ctx = { .dst = bt_conn_get_dst(conn), .found = false };
+
+    bt_foreach_bond(BT_ID_DEFAULT, find_bond, &ctx);
+    if (ctx.found) {
+        s_unpair_addr = *ctx.dst;
+        k_work_submit(&s_unpair_work);
+        LOG_WRN("Pairing request from an already bonded host: clearing old bond");
+        return BT_SECURITY_ERR_PAIR_NOT_ALLOWED;
+    }
+    return BT_SECURITY_ERR_SUCCESS;
 }
 #endif
 
 static struct bt_conn_auth_cb s_auth_cb = {
-    .passkey_display = auth_passkey_display,
-#if defined(CONFIG_BT_APP_PASSKEY)
-    .app_passkey     = auth_app_passkey,
+#if defined(CONFIG_BT_SMP_APP_PAIRING_ACCEPT)
+    .pairing_accept = auth_pairing_accept,
 #endif
-    .cancel          = auth_cancel,
+    .cancel = auth_cancel,
 };
 
 static void pairing_complete(struct bt_conn *conn, bool bonded)
@@ -312,6 +340,9 @@ void ble_service_register_callbacks(ble_heart_callback_t heart_cb,
 int ble_service_init(void)
 {
     k_work_init_delayable(&s_adv_work, adv_work_handler);
+#if defined(CONFIG_BT_SMP_APP_PAIRING_ACCEPT)
+    k_work_init(&s_unpair_work, unpair_work_handler);
+#endif
 
     int err = bt_conn_auth_cb_register(&s_auth_cb);
     if (!err) err = bt_conn_auth_info_cb_register(&s_auth_info_cb);

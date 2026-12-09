@@ -5,6 +5,7 @@ __pycache__/
 .vscode/
 .idea/
 
-# Keep precompiled flashable binary, ignore large ELF debug symbols
+# Keep precompiled flashable binary, ignore large ELF debug symbols & local backup binaries
 *.elf
+bin/zephyr_*.bin
 

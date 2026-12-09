@@ -16,7 +16,9 @@ LOG_MODULE_REGISTER(air_sensor, LOG_LEVEL_INF);
 static const struct device *i2c_dev = NULL;
 static uint16_t s_bmp_addr          = 0x76;
 static bool     s_bmp_initialized   = false;
-static bool     s_air_active        = false;
+static volatile bool s_air_active   = false;
+static int64_t  s_ignore_until      = 0;
+#define AIR_SETTLE_MS 300
 
 /* Calibration Parameters */
 static uint16_t dig_T1;
@@ -63,16 +65,20 @@ static int bmp280_read_calib(void)
     return 0;
 }
 
-static float bmp280_read_pressure_pa(void)
+/* Returns true and fills *out_pa on a valid reading; false on I2C error/invalid data. */
+static bool bmp280_read_pressure_pa(float *out_pa)
 {
-    if (!s_bmp_initialized) return 101325.0f;
+    if (!s_bmp_initialized) return false;
 
     uint8_t data[6];
     int ret = i2c_burst_read(i2c_dev, s_bmp_addr, BMP280_REG_PRESS_MSB, data, 6);
-    if (ret) return 101325.0f;
+    if (ret) return false;
 
     int32_t adc_p = ((int32_t)data[0] << 12) | ((int32_t)data[1] << 4) | ((int32_t)data[2] >> 4);
     int32_t adc_t = ((int32_t)data[3] << 12) | ((int32_t)data[4] << 4) | ((int32_t)data[5] >> 4);
+
+    /* 0x80000 = "no measurement yet" (sensor just left sleep mode) */
+    if (adc_p == 0x80000 || adc_t == 0x80000) return false;
 
     /* Temperature compensation */
     int32_t var1 = ((((adc_t >> 3) - ((int32_t)dig_T1 << 1))) * ((int32_t)dig_T2)) >> 11;
@@ -87,7 +93,7 @@ static float bmp280_read_pressure_pa(void)
     p_var1 = ((p_var1 * p_var1 * (int64_t)dig_P3) >> 8) + ((p_var1 * (int64_t)dig_P2) << 12);
     p_var1 = (((((int64_t)1) << 47) + p_var1)) * ((int64_t)dig_P1) >> 33;
 
-    if (p_var1 == 0) return 0.0f;
+    if (p_var1 == 0) return false;
 
     int64_t p = 1048576 - adc_p;
     p = (((p << 31) - p_var2) * 3125) / p_var1;
@@ -95,7 +101,8 @@ static float bmp280_read_pressure_pa(void)
     p_var2 = (((int64_t)dig_P8) * p) >> 19;
     p = ((p + p_var1 + p_var2) >> 8) + (((int64_t)dig_P7) << 4);
 
-    return (float)p / 256.0f;
+    *out_pa = (float)p / 256.0f;
+    return true;
 }
 
 int air_sensor_init(void)
@@ -138,15 +145,26 @@ bool air_sensor_calibrate(void)
     k_msleep(100);
 
     float sum = 0.0f;
-    for (int i = 0; i < AIR_CALIBRATION_SAMPLES; ++i) {
-        sum += bmp280_read_pressure_pa();
+    int good = 0;
+    /* Bounded retries so a dead bus cannot hang the command work item */
+    for (int i = 0; i < AIR_CALIBRATION_SAMPLES * 2 && good < AIR_CALIBRATION_SAMPLES; ++i) {
+        float pa;
+        if (bmp280_read_pressure_pa(&pa)) {
+            sum += pa;
+            good++;
+        }
         k_msleep(20);
     }
-    s_baseline_pressure = sum / (float)AIR_CALIBRATION_SAMPLES;
+    if (good < AIR_CALIBRATION_SAMPLES / 2) {
+        LOG_WRN("BMP280 calibration failed (%d valid samples)", good);
+        return false;
+    }
+    s_baseline_pressure = sum / (float)good;
     s_first_reading     = true;
     s_air_detected      = false;
     s_on_count          = 0;
     s_off_count         = 0;
+    s_ignore_until      = k_uptime_get() + AIR_SETTLE_MS;
 
     LOG_INF("BMP280 Calibrated: Baseline Pressure = %.2f Pa", (double)s_baseline_pressure);
     return true;
@@ -154,11 +172,18 @@ bool air_sensor_calibrate(void)
 
 void air_sensor_set_active(bool active)
 {
-    s_air_active = active;
     if (active) {
-        air_sensor_calibrate();
-        LOG_INF(">>> Mouth Airway Sensor ACTIVATED (Cmd 'M1')");
+        /* Stay inactive until the baseline is valid, so the air thread cannot
+         * compare readings against a stale/zero baseline (false first breath). */
+        s_air_active = false;
+        if (air_sensor_calibrate()) {
+            s_air_active = true;
+            LOG_INF(">>> Mouth Airway Sensor ACTIVATED (Cmd 'M1')");
+        } else {
+            LOG_WRN("Mouth Airway Sensor NOT activated (calibration failed)");
+        }
     } else {
+        s_air_active = false;
         if (s_bmp_initialized) {
             i2c_reg_write_byte(i2c_dev, s_bmp_addr, BMP280_REG_CTRL_MEAS, 0x00); /* Sleep */
         }
@@ -175,7 +200,10 @@ bool air_sensor_update(bool *out_air_detected)
 {
     if (!s_air_active || !s_bmp_initialized) return false;
 
-    float pressure = bmp280_read_pressure_pa();
+    if (k_uptime_get() < s_ignore_until) return false;   /* settle after calibration */
+
+    float pressure;
+    if (!bmp280_read_pressure_pa(&pressure)) return false; /* skip bad sample */
     float diff = pressure - s_baseline_pressure;
 
     if (s_first_reading) {

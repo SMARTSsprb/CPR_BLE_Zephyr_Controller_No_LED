@@ -4,7 +4,8 @@ Ultra-low-latency, deterministic CPR Training Monitor firmware running on **Zeph
 
 > **Firmware v10.0.0:** the mobile App now connects **directly** to the Manikin **and** directly to the AED.
 > The Manikin no longer connects to the AED (the old `@` bridge was removed).
-> `bin/zephyr.bin` is updated and compiled for the **CPR_101** target using **Zephyr RTOS v4.5.x**.
+> `bin/zephyr.bin` is the OLD firmware: rebuild before flashing (see section 7).
+> This version has not been compiled or run yet; test with nRF Connect first.
 
 ---
 
@@ -20,7 +21,7 @@ Ultra-low-latency, deterministic CPR Training Monitor firmware running on **Zeph
                           ▼         ▼
             ┌──────────────────┐   ┌──────────────────┐
             │  CPR Manikin     │   │  AED Controller  │
-            │  "CPR_101"       │   │  "AED_001"       │
+            │  "CPR_106"       │   │  "AED_001"       │
             │  (peripheral)    │   │  (peripheral)    │
             └──────────────────┘   └──────────────────┘
                  Manikin and AED never talk to each other.
@@ -90,7 +91,6 @@ The old `PTYPE_AED` (`0x04`) is no longer sent by the Manikin. AED events come f
 ## 5. BLE Security
 
 * LE Secure Connections only, **fixed passkey** (`BLE_PASSKEY` in `src/cpr_config.h`, default `654321`). **Change it per unit** and print it on the label.
-* Fixed passkey authentication is configured via `CONFIG_BT_APP_PASSKEY=y` in `prj.conf` and registered through the `auth_app_passkey` callback in `s_auth_cb` (Zephyr v4.5.x compatible).
 * Every GATT attribute needs an authenticated + encrypted link (`BT_GATT_PERM_*_AUTHEN`).
 * One bonded App (`BT_MAX_PAIRED=1`), bond stored in flash (NVS via Zephyr Settings).
 * Not implemented yet: button-triggered pairing mode and advertising only to the bonded App.
@@ -131,7 +131,7 @@ Bond storage needs the board's `storage_partition` (flash). If the build complai
 
 ```
 CPR_BLE_Zephyr_Controller_No_LED/
-├── bin/zephyr.bin                 ← Compiled flashable binary (CPR_101, Zephyr v4.5.x)
+├── bin/zephyr.bin                 ← OLD precompiled binary (rebuild!)
 ├── src/
 │   ├── main.c                     ← Entry point, event sending, command work, sensor threads
 │   ├── cpr_config.h               ← Pinout, timings, passkey, packet type codes

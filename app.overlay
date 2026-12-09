@@ -10,6 +10,11 @@
 #include <zephyr/dt-bindings/pinctrl/esp32c3-pinctrl.h>
 
 / {
+    chosen {
+        zephyr,console = &usb_serial;
+        zephyr,shell-uart = &usb_serial;
+    };
+
     cpr_sensors {
         compatible = "gpio-keys";
         ir1_pin: ir1 {
