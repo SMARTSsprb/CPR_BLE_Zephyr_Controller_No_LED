@@ -11,6 +11,7 @@
  *   A0 / A1  pad listener off / on   (both pads wait for detection)
  *   B0 / B1  breath listener off / on
  *   H0 / H1  heart stopped / heart normal 72 bpm
+ *   O1       reboot into OTA bootloader/loader mode
  *
  * Link security: LE Secure Connections only, authenticated (fixed passkey),
  * bonded. Every GATT attribute requires an authenticated, encrypted link.
@@ -32,12 +33,14 @@ typedef void (*ble_announce_callback_t)(void);          /* C or ?               
 typedef void (*ble_pad_callback_t)(bool on);            /* A1 = true, A0 = false */
 typedef void (*ble_air_callback_t)(bool on);            /* B1 = true, B0 = false */
 typedef void (*ble_session_callback_t)(bool notify_on); /* App (un)subscribed    */
+typedef void (*ble_ota_callback_t)(void);               /* O1 = enter OTA mode   */
 
 void ble_service_register_callbacks(ble_heart_callback_t heart_cb,
                                     ble_announce_callback_t announce_cb,
                                     ble_pad_callback_t pad_cb,
                                     ble_air_callback_t air_cb,
-                                    ble_session_callback_t session_cb);
+                                    ble_session_callback_t session_cb,
+                                    ble_ota_callback_t ota_cb);
 
 int ble_service_init(void);
 

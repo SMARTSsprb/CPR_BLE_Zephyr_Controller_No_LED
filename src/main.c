@@ -12,10 +12,12 @@
  *   PTYPE_HEART       0x06  heart mode 0 off, 1 normal pulse
  *   PTYPE_PAD_CHEST   0x07  chest pad (= left)  0 detached, 1 attached
  *   PTYPE_PAD_HIP     0x08  hip pad (= right)   0 detached, 1 attached
+ *   PTYPE_OTA         0x0B  ota mode 1 entering OTA loader
  *
  * Commands from the App (NUS RX):
  *   C or ?   announce      A0 / A1   pad listener off / on (both pads)
  *   B0 / B1  breath off/on H0 / H1   heart stopped / normal 72 bpm
+ *   O1       enter OTA mode (notifies PTYPE_OTA=1, sets boot flag, reboots)
  *
  * When the App enables notify, the current values are sent once (snapshot).
  */
@@ -23,7 +25,11 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/atomic.h>
+#include <zephyr/sys/reboot.h>
 #include <zephyr/bluetooth/bluetooth.h>
+#ifdef CONFIG_RETENTION_BOOT_MODE
+#include <zephyr/retention/bootmode.h>
+#endif
 
 #include "cpr_config.h"
 #include "cpr_protocol.h"
@@ -76,7 +82,7 @@ static void send_event(uint8_t type, int8_t value)
  * a work item. The work item (system work queue) does the slow work
  * (calibration, motor, notify).
  * ============================================================================= */
-enum { F_HEART, F_PAD, F_AIR, F_ANNOUNCE, F_SNAPSHOT };
+enum { F_HEART, F_PAD, F_AIR, F_ANNOUNCE, F_SNAPSHOT, F_OTA };
 
 static atomic_t s_flags;
 static volatile bool s_req_heart = false;
@@ -119,6 +125,12 @@ static void on_ble_session(bool notify_on)
     }
 }
 
+static void on_ble_ota_cmd(void)
+{
+    atomic_set_bit(&s_flags, F_OTA);
+    k_work_submit(&s_cmd_work);
+}
+
 static void cmd_work_handler(struct k_work *work)
 {
     ARG_UNUSED(work);
@@ -156,6 +168,30 @@ static void cmd_work_handler(struct k_work *work)
         send_event(PTYPE_HEART,     s_heart_on ? 1 : 0);
         send_event(PTYPE_PAD_CHEST, s_last_chest ? 1 : 0);
         send_event(PTYPE_PAD_HIP,   s_last_hip ? 1 : 0);
+    }
+
+    if (atomic_test_and_clear_bit(&s_flags, F_OTA)) {
+        LOG_WRN("[CMD] OTA mode requested (O1) -> stopping sensors & rebooting");
+        haptic_set_mode(HEART_STOPPED);
+        s_heart_on = false;
+        aed_sensor_set_active(false);
+        air_sensor_set_active(false);
+
+        /* Notify App using the same 15-byte CprPacket format before rebooting */
+        send_event(PTYPE_OTA, 1);
+
+#ifdef CONFIG_RETENTION_BOOT_MODE
+        int rc = bootmode_set(BOOT_MODE_TYPE_BOOTLOADER);
+        if (rc != 0) {
+            LOG_ERR("bootmode_set failed (err %d)", rc);
+        }
+#else
+        LOG_WRN("CONFIG_RETENTION_BOOT_MODE not enabled: rebooting into default slot");
+#endif
+
+        /* Allow BLE TX notify packet to flush over the air before reset */
+        k_msleep(150);
+        sys_reboot(SYS_REBOOT_COLD);
     }
 }
 
@@ -294,7 +330,8 @@ int main(void)
         on_ble_announce_cmd,
         on_ble_pad_cmd,
         on_ble_air_cmd,
-        on_ble_session
+        on_ble_session,
+        on_ble_ota_cmd
     );
 
     /* 3. Initialize BLE GATT & Advertising */

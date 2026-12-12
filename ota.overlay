@@ -1,0 +1,41 @@
+/*
+ * Shared ESP32-C3 retention RAM region for MCUboot Way B boot-mode handoff.
+ * Reserves the top 64 bytes of RTC_FAST_RAM (0x50001FC0..0x50001FFF), keeping
+ * the bottom of RTC_FAST_RAM clear of CONFIG_RESERVE_RTC_MEM (24 B) and away
+ * from SRAM1 ROM bootloader scratch space.
+ */
+
+/ {
+	chosen {
+		zephyr,boot-mode = &boot_mode0;
+	};
+
+	soc {
+		ota_retained_ram: memory@50001fc0 {
+			compatible = "zephyr,memory-region", "mmio-sram";
+			reg = <0x50001fc0 0x40>;
+			zephyr,memory-region = "RetainedMem";
+			status = "okay";
+
+			retainedmem0: retainedmem {
+				compatible = "zephyr,retained-ram";
+				status = "okay";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				boot_mode0: boot_mode@0 {
+					compatible = "zephyr,retention";
+					status = "okay";
+					reg = <0x0 0x4>;
+					prefix = [4f 54];
+					checksum = <1>;
+				};
+			};
+		};
+	};
+};
+
+&rtc_fast_ram {
+	reg = <0x50000000 0x1fc0>;
+};
+

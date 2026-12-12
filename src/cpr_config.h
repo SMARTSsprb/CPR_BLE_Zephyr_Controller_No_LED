@@ -115,7 +115,9 @@
 #define PTYPE_HEART              0x06   /* value: heart mode 0 off, 1 normal pulse */
 #define PTYPE_PAD_CHEST          0x07   /* value: chest pad (= left) 0 detached, 1 attached */
 #define PTYPE_PAD_HIP            0x08   /* value: hip pad (= right) 0 detached, 1 attached */
+#define PTYPE_OTA                0x0B   /* value: 1 = entering OTA mode */
 /* 0x04 (old PTYPE_AED) is no longer sent by the Manikin; AED events come from the AED unit */
+/* 0x09 / 0x0A are used by the external AED unit (PTYPE_AED_POWER / PTYPE_AED_SHOCK) */
 
 typedef enum {
     DEPTH_FAILED_RECOIL = -1,

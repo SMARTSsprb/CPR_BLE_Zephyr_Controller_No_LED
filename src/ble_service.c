@@ -3,7 +3,7 @@
  * @brief   Zephyr BLE GATT Nordic UART Service & Battery Service Implementation
  * @version 10.0.0
  *
- * Commands (NUS RX):  C ?  |  A0 A1  |  B0 B1  |  H0 H1
+ * Commands (NUS RX):  C ?  |  A0 A1  |  B0 B1  |  H0 H1  |  O1
  * Events   (NUS TX):  15 byte CprPacket / 20 byte AnnouncePacket notifications
  *
  * Security: LE Secure Connections, Just Works (no passkey), bonded.
@@ -54,6 +54,7 @@ static ble_announce_callback_t  s_announce_cb = NULL;
 static ble_pad_callback_t       s_pad_cb      = NULL;
 static ble_air_callback_t       s_air_cb      = NULL;
 static ble_session_callback_t   s_session_cb  = NULL;
+static ble_ota_callback_t       s_ota_cb      = NULL;
 
 /* Nordic UART Service (NUS) UUIDs */
 static struct bt_uuid_128 nus_uuid    = BT_UUID_INIT_128(BT_UUID_NUS_SERVICE_VAL);
@@ -91,6 +92,8 @@ static ssize_t on_nus_rx_write(struct bt_conn *conn,
         if (s_air_cb) s_air_cb(on);
     } else if (c == 'H' && valid_arg) {
         if (s_heart_cb) s_heart_cb(on);
+    } else if (c == 'O' && arg == '1') {
+        if (s_ota_cb) s_ota_cb();
     } else {
         LOG_WRN("[RX BLOCKED] Unknown command (len %u, first byte 0x%02x)", len, (uint8_t)cmd_buf[0]);
     }
@@ -328,13 +331,15 @@ void ble_service_register_callbacks(ble_heart_callback_t heart_cb,
                                     ble_announce_callback_t announce_cb,
                                     ble_pad_callback_t pad_cb,
                                     ble_air_callback_t air_cb,
-                                    ble_session_callback_t session_cb)
+                                    ble_session_callback_t session_cb,
+                                    ble_ota_callback_t ota_cb)
 {
     s_heart_cb    = heart_cb;
     s_announce_cb = announce_cb;
     s_pad_cb      = pad_cb;
     s_air_cb      = air_cb;
     s_session_cb  = session_cb;
+    s_ota_cb      = ota_cb;
 }
 
 int ble_service_init(void)

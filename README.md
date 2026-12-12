@@ -54,6 +54,7 @@ The App reads the pads from the Manikin and decides when to enable the AED shock
 | **`A0`** / **`A1`** | Pad listener off / on. `A1` calibrates **both** pads (pads must be detached) and starts waiting for detection |
 | **`B0`** / **`B1`** | Breath listener off / on (BMP280 calibrates for about 1 s) |
 | **`H0`** / **`H1`** | Heart stopped / heart normal pulse (72 bpm) |
+| **`O1`** | Enter OTA mode (sends `0x0B` = `1` packet, sets boot flag if enabled, and reboots) |
 
 Unknown commands are ignored. The old commands (`A2`, `M`, `E`, `D`, `K`, `S`, `B` single beat, `H2`, `H3`, `SHOCK_*`, `@...`) were removed.
 When the App disconnects, the Manikin stops everything (heart stopped, pad and breath listeners off).
@@ -71,6 +72,7 @@ Events are sent **only when a value changes**. When the App enables notify, the 
 | `0x06` | heart mode | `0` off, `1` normal pulse |
 | `0x07` | padChest (= padLeft) | `0` detached, `1` attached |
 | `0x08` | padHip (= padRight) | `0` detached, `1` attached |
+| `0x0B` | ota | `1` when entering OTA mode (`O1`) |
 | `0x01` | announce (20 bytes) | reply to `C` / `?`: battery, deviceID, name, device type |
 
 | Offset | Field | Type | Description |
